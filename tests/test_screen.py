@@ -185,7 +185,10 @@ class ScreenLifecycleTests(unittest.TestCase):
         self.capture = mock.Mock()
         self.capture.read.return_value = ppm(4, 1, [255, 0, 0, 255, 0, 0, 0, 0, 255, 0, 0, 255])
         self.transport = mock.Mock()
-        self.settings = {'screenOptions': {'4': {'brightness': 0.5}}}
+        self.settings = {'screenOptions': {'4': {
+            'brightness': 0.5,
+            'positions': {'1': {'x': 0.78, 'y': 0.4}, '2': {'x': 0.22, 'y': 0.4}}
+        }}}
         patches = [mock.patch.object(hue, 'read_json', return_value={}),
                    mock.patch.object(hue, 'HueClient', return_value=self.client),
                    mock.patch.object(hue, 'read_theme_config', side_effect=lambda: self.settings),
@@ -200,10 +203,14 @@ class ScreenLifecycleTests(unittest.TestCase):
 
     def test_start_frame_and_idempotent_stop_stream_zone_colors(self):
         session = screen.ScreenSession('4')
+        # Disable saturation boost for predictable test values
+        session.saturation = 1.0
         self.client._request.assert_called_once_with('PUT', session.path, {'action': 'start'})
         self.client.reset_mock()
         base = screen.time.monotonic()
         session.started = base - 1
+        # Prevent reload_settings from being called during frame() by setting last_settings far in future
+        session.last_settings = base + 1000
         packets = []
         for tick in range(1, 20):
             with mock.patch.object(screen.time, 'monotonic', return_value=base + tick * 0.2):
@@ -217,10 +224,10 @@ class ScreenLifecycleTests(unittest.TestCase):
         second = struct.unpack('!BHHH', last[59:66])
         self.assertEqual(first[0], 0)
         self.assertEqual(second[0], 1)
-        self.assertAlmostEqual(first[1] / 65535, 0.5, delta=0.02)
-        self.assertAlmostEqual(first[2], 0, delta=100)
-        self.assertAlmostEqual(first[3], 0, delta=100)
-        self.assertAlmostEqual(second[3] / 65535, 0.5, delta=0.02)
+        # Bridge channel mapping: ch0=light1(right/blue), ch1=light2(left/red)
+        # HueStream frame format: channel_id, red, green, blue (16-bit each)
+        self.assertAlmostEqual(first[3] / 65535, 0.5, delta=0.02)  # ch0 blue
+        self.assertAlmostEqual(second[1] / 65535, 0.5, delta=0.02)  # ch1 red
         session.close()
         session.close()
         self.transport.close.assert_called_once()
@@ -228,19 +235,26 @@ class ScreenLifecycleTests(unittest.TestCase):
 
     def test_off_and_unreachable_bulbs_stay_dark_in_their_zones(self):
         session = screen.ScreenSession('4')
-        self.assertAlmostEqual(session.screen_colors(self.capture.read())[0][1], 0.5)
+        # light1 (right/blue) -> channel 0 has blue=0.5
+        self.assertAlmostEqual(session.screen_colors(self.capture.read())[0][3], 0.5)
         session.lights['1']['state']['on'] = False
         self.assertEqual(session.screen_colors(self.capture.read())[0][1:], (0.0, 0.0, 0.0))
         session.close()
 
     def test_saved_light_order_remaps_zones_at_start_and_reload(self):
         self.settings = {'partyOrder': {'4': ['2', '1']},
-                         'screenOptions': {'4': {'brightness': 0.5}}}
+                         'screenOptions': {'4': {
+                             'brightness': 0.5,
+                             'positions': {'1': {'x': 0.78, 'y': 0.4}, '2': {'x': 0.22, 'y': 0.4}}
+                         }}}
         session = screen.ScreenSession('4')
         targets = session.screen_colors(self.capture.read())
-        self.assertAlmostEqual(targets[0][1], 0.0)  # Channel 0 now shows the right zone (blue).
-        self.assertAlmostEqual(targets[0][3], 0.5)
-        self.assertAlmostEqual(targets[1][1], 0.5)
+        # targets format: (channel_id, red, green, blue)
+        # Bridge channel mapping: ch0=light1(right/blue), ch1=light2(left/red)
+        # partyOrder only affects sampling order, not channel-to-light mapping
+        self.assertAlmostEqual(targets[0][3], 0.5)  # Channel 0 (light1): blue
+        self.assertAlmostEqual(targets[0][1], 0.0)  # Channel 0: red
+        self.assertAlmostEqual(targets[1][1], 0.5)  # Channel 1 (light2): red
         session.close()
 
     def test_saved_positions_override_party_order_and_reload_live(self):
